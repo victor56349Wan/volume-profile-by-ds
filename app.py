@@ -77,8 +77,8 @@ _start_ms = _end_ms - get_timeframe_ms(timeframe)
 if source == "kline":
     kline_interval = st.sidebar.selectbox(
         "K-line Interval",
-        options=["1m", "5m", "15m", "1h"],
-        index=0,  # default 1m
+        options=["1s", "1m", "5m", "15m", "1h"],
+        index=1,  # default 1m
         key="kline_interval_select",
         help="Candle interval for kline-based profile.",
     )

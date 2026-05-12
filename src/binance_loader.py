@@ -23,7 +23,7 @@ TIMEFRAME_MAP = {
     "7d": 604_800_000,
 }
 
-KLINE_INTERVALS = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h"}
+KLINE_INTERVALS = {"1s": "1s", "1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h"}
 
 KLINE_MAX_LIMIT = 1000
 TICK_MAX_LIMIT = 1000
