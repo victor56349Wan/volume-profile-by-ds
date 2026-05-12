@@ -389,7 +389,32 @@ for col, sym in zip([col1, col2], SYMBOLS):
 
         st.plotly_chart(fig, use_container_width=True, key=f"chart_{sym}")
 
-# ── Comparison Metrics Table ──────────────────────────────────────
+# ── Cross-source comparison (always load kline for reference) ──
+
+kline_profiles: dict = {}
+if source == "tick":
+    # Load kline data for comparison (fast, ~1-2s, sequential to avoid
+    # Streamlit ScriptRunContext warnings from ThreadPoolExecutor).
+    _comp_interval = "1m"
+    with st.spinner("Loading kline data for cross-source comparison..."):
+        for sym in SYMBOLS:
+            try:
+                kdf = _load(sym, "kline", timeframe, _comp_interval,
+                            None, anchor_end_ms, False)
+                if not kdf.empty:
+                    kline_profiles[sym] = calculate(
+                        kdf, source="kline", num_bins=num_bins,
+                        value_area_pct=va_pct,
+                    )
+            except Exception:
+                kline_profiles[sym] = None
+else:
+    # Primary is kline — results already hold the kline profiles.
+    kline_profiles = {sym: results.get(sym) for sym in SYMBOLS}
+
+# ── Comparison Summary ──────────────────────────────────────────
+
+tick_profiles = results if source == "tick" else None
 
 if all(r is not None for r in results.values()):
     st.divider()
@@ -398,6 +423,46 @@ if all(r is not None for r in results.values()):
     r_btc = results["BTCUSDT"]
     r_eth = results["ETHUSDT"]
 
+    # ── Cross-source POC/VAH/VAL table ──
+    if tick_profiles is not None:
+        st.markdown("**Tick vs K-line — POC / VAH / VAL**")
+        for sym in SYMBOLS:
+            tp = tick_profiles.get(sym)
+            kp = kline_profiles.get(sym)
+            if tp is None or kp is None:
+                st.write(f"**{sym}**: N/A")
+                continue
+            price_fmt = ".2f" if sym == "ETHUSDT" else ".2f"
+            rows = []
+            for label, key in [("POC", "poc_price"), ("VAH", "vah_price"), ("VAL", "val_price")]:
+                tv = tp[key]
+                kv = kp[key]
+                diff = tv - kv
+                diff_pct = (tv / kv - 1) * 100 if kv != 0 else 0.0
+                rows.append({
+                    "": label,
+                    "Tick": f"${tv:{price_fmt}}",
+                    "K-line": f"${kv:{price_fmt}}",
+                    "Diff": f"${diff:+,{price_fmt}}",
+                    "Diff%": f"{diff_pct:+.2f}%",
+                })
+            st.write(f"**{sym}**")
+            st.dataframe(
+                rows, use_container_width=True, hide_index=True,
+            )
+    else:
+        st.markdown("**POC / VAH / VAL**")
+        kp_btc = kline_profiles.get("BTCUSDT")
+        kp_eth = kline_profiles.get("ETHUSDT")
+        if kp_btc and kp_eth:
+            st.write(f"BTC: POC ${kp_btc['poc_price']:,.2f}  |  "
+                     f"VAH ${kp_btc['vah_price']:,.2f}  |  "
+                     f"VAL ${kp_btc['val_price']:,.2f}")
+            st.write(f"ETH: POC ${kp_eth['poc_price']:,.2f}  |  "
+                     f"VAH ${kp_eth['vah_price']:,.2f}  |  "
+                     f"VAL ${kp_eth['val_price']:,.2f}")
+
+    # ── Metrics row ──
     comp_col1, comp_col2, comp_col3, comp_col4 = st.columns(4)
 
     with comp_col1:

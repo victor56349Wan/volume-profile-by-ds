@@ -27,8 +27,8 @@ KLINE_INTERVALS = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h"}
 
 KLINE_MAX_LIMIT = 1000
 TICK_MAX_LIMIT = 1000
-TICK_RATE_PER_SEC = 18
-TICK_PARALLEL_SLICES = 12
+TICK_RATE_PER_SEC = 20
+TICK_PARALLEL_SLICES = 18
 
 _TICK_DEFAULT_MAX = 500_000
 
@@ -149,9 +149,10 @@ class _RateLimiter:
     def acquire(self) -> None:
         with self._lock:
             now = time.monotonic()
-            if now < self._next:
-                time.sleep(self._next - now)
-            self._next = time.monotonic() + self._interval
+            wait = self._next - now if now < self._next else 0.0
+            self._next = max(now, self._next) + self._interval
+        if wait > 0:
+            time.sleep(wait)
 
 
 # Module-level shared rate limiter — all concurrent fetches share this.
@@ -370,6 +371,7 @@ def _find_overlapping_cache(
     best_cache_start = 0
     best_cache_end = 0
     best_overlap_ms = 0
+    best_score = (-1, 0, 0)
 
     for path in sorted(_CACHE_DIR.glob(f"{symbol}_*_tick.pkl")):
         parsed = _parse_cache_filename(path)
@@ -413,8 +415,23 @@ def _find_overlapping_cache(
             ):
                 continue
 
-            score = (overlap_ms, len(df))
-            if score > (best_overlap_ms, 0):
+            # Reject caches with large internal gaps in the overlap region
+            # (overlap-created caches can have hidden gaps invisible to
+            # boundary checks).
+            ov_mask = (df["timestamp"] >= ov_start_ts) & (
+                df["timestamp"] <= ov_end_ts
+            )
+            ov_slice = df.loc[ov_mask]
+            if len(ov_slice) > 1:
+                ov_diffs = ov_slice["timestamp"].diff().dropna()
+                if ov_diffs.max() > pd.Timedelta(hours=2):
+                    continue
+
+            # Prefer non-overlap sources, then more overlap, then more trades.
+            src_boost = 0 if (meta or {}).get("source") == "overlap" else 1
+            score = (src_boost, overlap_ms, len(df))
+            if score > best_score:
+                best_score = score
                 best_overlap_ms = overlap_ms
                 best_df = df
                 best_meta = meta
@@ -563,10 +580,7 @@ def fetch_agg_trades_window(
             return sliced
 
     # ── 2.6. overlapping cache (partial overlap — stitch cached + fresh) ──
-    # Only for capped requests: No-limit must be a clean download to avoid
-    # chained overlap caches whose file timestamps can drift from actual data
-    # coverage, producing internal gaps invisible to boundary checks.
-    if use_cache and max_trades is not None:
+    if use_cache:
         overlap_df, overlap_meta, ov_cache_start, ov_cache_end = (
             _find_overlapping_cache(symbol, start_ms, end_ms)
         )
@@ -579,15 +593,28 @@ def fetch_agg_trades_window(
             mask = (overlap_df["timestamp"] >= ov_start_ts) & (
                 overlap_df["timestamp"] <= ov_end_ts
             )
-            parts = [overlap_df.loc[mask].copy()]
+            ov_data = overlap_df.loc[mask].copy()
+            parts = [ov_data]
             any_trunc = False
+
+            # Recalculate missing ranges from actual data coverage, not file
+            # timestamps.  File timestamps can drift from real coverage when a
+            # cache was itself overlap-created, leading to under-sized gaps.
+            if len(ov_data) > 0:
+                actual_ov_start = ov_data["timestamp"].min()
+                actual_ov_end = ov_data["timestamp"].max()
+                ov_start_ms = int(actual_ov_start.timestamp() * 1000)
+                ov_end_ms = int(actual_ov_end.timestamp() * 1000)
+            else:
+                ov_start_ms = ov_actual_start
+                ov_end_ms = ov_actual_end
 
             total_window_ms = end_ms - start_ms
             missing_ranges: list[tuple[int, int]] = []
-            if start_ms < ov_actual_start:
-                missing_ranges.append((start_ms, ov_actual_start - 1))
-            if ov_actual_end < end_ms:
-                missing_ranges.append((ov_actual_end + 1, end_ms))
+            if start_ms < ov_start_ms:
+                missing_ranges.append((start_ms, ov_start_ms - 1))
+            if ov_end_ms < end_ms:
+                missing_ranges.append((ov_end_ms + 1, end_ms))
 
             for miss_start, miss_end in missing_ranges:
                 miss_ms = miss_end - miss_start + 1
@@ -612,18 +639,50 @@ def fetch_agg_trades_window(
             result.sort_values("timestamp", inplace=True)
             result.reset_index(drop=True, inplace=True)
 
-            result.attrs["tick_truncated"] = any_trunc
-            result.attrs["elapsed_s"] = round(time.monotonic() - t0, 1)
-            result.attrs["cache_hit"] = "overlap"
-            if use_cache:
-                meta = {
-                    "total_trades": len(result),
-                    "truncated": any_trunc,
-                    "elapsed_s": result.attrs["elapsed_s"],
-                    "slices": [],
-                }
-                _save_cache(symbol, start_ms, end_ms, result, max_trades, meta)
-            return result
+            # Post-stitch validation: reject results with large internal gaps
+            # (indicates the overlap source had hidden corruption).
+            valid = True
+            if len(result) > 1:
+                _diffs = result["timestamp"].diff().dropna()
+                if _diffs.max() > pd.Timedelta(hours=2):
+                    valid = False
+
+            if valid:
+                result.attrs["tick_truncated"] = any_trunc
+                result.attrs["elapsed_s"] = round(time.monotonic() - t0, 1)
+                result.attrs["cache_hit"] = "overlap"
+                if use_cache:
+                    slice_entries: list[dict] = []
+                    # Overlap portion from cache
+                    if len(ov_data) > 0:
+                        slice_entries.append({
+                            "start_ms": ov_start_ms,
+                            "end_ms": ov_end_ms,
+                            "trade_count": len(ov_data),
+                            "truncated": False,
+                            "source": "cached",
+                        })
+                    # Gap fetches
+                    for i, (ms, me) in enumerate(missing_ranges):
+                        pi = 1 + i
+                        if pi < len(parts) and len(parts[pi]) > 0:
+                            slice_entries.append({
+                                "start_ms": ms,
+                                "end_ms": me,
+                                "trade_count": len(parts[pi]),
+                                "truncated": parts[pi].attrs.get("tick_truncated", False),
+                                "source": "fetched",
+                            })
+                    meta = {
+                        "total_trades": len(result),
+                        "truncated": any_trunc,
+                        "elapsed_s": result.attrs["elapsed_s"],
+                        "source": "overlap",
+                        "slices": slice_entries,
+                    }
+                    _save_cache(symbol, start_ms, end_ms, result, max_trades, meta)
+                return result
+            # Validation failed → fall through to fresh download (step 3).
 
     # ── 3. build slice plan ──
     window_ms = end_ms - start_ms
