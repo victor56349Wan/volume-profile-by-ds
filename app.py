@@ -1,4 +1,4 @@
-"""Volume Profile Dashboard — BTCUSDT & ETHUSDT comparison with kline/tick toggle."""
+"""Volume Profile Dashboard — BTCUSDT/ETHUSDT + US Stocks."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
@@ -7,7 +7,6 @@ import time
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 
 from src.binance_loader import (
     TICK_PARALLEL_SLICES,
@@ -16,10 +15,17 @@ from src.binance_loader import (
     load_data,
     TIMEFRAME_MAP,
 )
+from src.yahoo_loader import (
+    YAHOO_DAILY_INTERVALS,
+    YAHOO_INTRADAY_INTERVALS,
+    YAHOO_TIMEFRAME_MAP,
+    get_yahoo_timeframe_ms,
+    load_data as load_yahoo_data,
+)
 from src.volume_profile import calculate
 
 st.set_page_config(
-    page_title="Volume Profile — BTC & ETH",
+    page_title="Volume Profile",
     page_icon="📊",
     layout="wide",
 )
@@ -31,8 +37,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT"]
-COLORS = {"BTCUSDT": "#F7931A", "ETHUSDT": "#627EEA"}
+COLOR_PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]
 
 # ── Sidebar Controls ──────────────────────────────────────────────
 
@@ -40,40 +45,98 @@ st.sidebar.title("Controls")
 
 source = st.sidebar.radio(
     "Data Source",
-    options=["kline", "tick"],
-    format_func=lambda x: "K-line (OHLCV)" if x == "kline" else "Tick (aggTrades)",
-    help="K-line distributes candle volume across its high-low range. "
-    "Tick bins each trade at its exact execution price.",
+    options=["kline", "tick", "yahoo"],
+    format_func=lambda x: {
+        "kline": "Binance K-line (OHLCV)",
+        "tick": "Binance Tick (aggTrades)",
+        "yahoo": "Yahoo Finance (OHLCV)",
+    }.get(x, x),
+    help="Select data source: Binance K-line, Binance Tick (aggTrades), or Yahoo Finance (US stocks).",
 )
+
+# ── Price Bins & Value Area (fixed position to prevent duplication on source switch) ──
+num_bins = st.sidebar.slider(
+    "Price Bins",
+    min_value=30,
+    max_value=200,
+    value=100,
+    step=10,
+    help="Number of equal-width price buckets.",
+)
+
+va_pct = st.sidebar.slider(
+    "Value Area %",
+    min_value=50,
+    max_value=90,
+    value=70,
+    step=5,
+    help="Percentage of total volume considered the 'value area'.",
+) / 100.0
+
+# ── Dynamic symbols & colors ──
+if source == "yahoo":
+    ticker_input = st.sidebar.text_input(
+        "Stock Tickers",
+        value="AAPL, MSFT",
+        help="Enter 1-2 US stock tickers, comma-separated (e.g., AAPL, MSFT).",
+    )
+    SYMBOLS = [t.strip().upper() for t in ticker_input.split(",") if t.strip()]
+    if not SYMBOLS:
+        SYMBOLS = ["AAPL"]
+    COLORS = {sym: COLOR_PALETTE[i % len(COLOR_PALETTE)] for i, sym in enumerate(SYMBOLS)}
+else:
+    SYMBOLS = ["BTCUSDT", "ETHUSDT"]
+    COLORS = {"BTCUSDT": "#F7931A", "ETHUSDT": "#627EEA"}
+
+# ── Timeframe (source-dependent) ──
+if source == "yahoo":
+    tf_options = list(YAHOO_TIMEFRAME_MAP.keys())
+else:
+    tf_options = list(TIMEFRAME_MAP.keys())
+
+# Find index for default "24h" or "1d"
+default_tf = "24h" if source != "yahoo" else "1d"
+default_tf_idx = tf_options.index(default_tf) if default_tf in tf_options else len(tf_options) // 2
 
 timeframe = st.sidebar.selectbox(
     "Time Window",
-    options=list(TIMEFRAME_MAP.keys()),
-    index=2,  # default 24h
+    options=tf_options,
+    index=default_tf_idx,
     help="Analysis lookback period.",
 )
 
 # ── Date anchor ──
 today = date.today()
+_date_tz = "US/Eastern" if source == "yahoo" else "UTC"
+_date_tz_label = "ET" if source == "yahoo" else "UTC"
 anchor_date = st.sidebar.date_input(
-    "Anchor date (UTC)",
+    f"Anchor date ({_date_tz_label})",
     value=today,
     max_value=today,
-    help="Window ends at 23:59:59 UTC on this date. "
-    "Choose today for live / relative-to-now data.",
+    help=f"Window ends at midnight {_date_tz_label} on the **next** day after this date. "
+    "Choose today for live / relative-to-now data. "
+    f"For US stocks this gives the trading day of the selected date ({_date_tz_label}).",
 )
-if anchor_date == today:
-    anchor_end_ms = None  # "now"
+# Exclusive end: midnight following the anchor date (in source timezone)
+anchor_tz = pd.Timestamp(anchor_date, tz=_date_tz)
+_end_ms = int((anchor_tz + pd.Timedelta(days=1)).timestamp() * 1000)
+
+if anchor_date == today and source != "yahoo":
+    # Binance: use "now" for live data (crypto trades 24/7)
+    _end_ms = int(time.time() * 1000)
+# For Yahoo: always use exclusive midnight end so the window maps
+# to the anchor date's trading day consistently, regardless of time of day.
+if source == "yahoo":
+    _start_ms = _end_ms - get_yahoo_timeframe_ms(timeframe)
+    anchor_end_ms = _end_ms  # fixed per-date value
+elif anchor_date == today:
+    _start_ms = _end_ms - get_timeframe_ms(timeframe)
+    anchor_end_ms = None  # live — cache key stays stable
 else:
-    # End of selected day in UTC (inclusive): start of next day minus 1ms
-    anchor_end_ms = int(
-        pd.Timestamp(anchor_date, tz="UTC").timestamp() * 1000
-        + 86_400_000 - 1
-    )
+    _start_ms = _end_ms - get_timeframe_ms(timeframe)
+    anchor_end_ms = _end_ms  # fixed per-date value
 
-_end_ms = anchor_end_ms if anchor_end_ms is not None else int(time.time() * 1000)
-_start_ms = _end_ms - get_timeframe_ms(timeframe)
-
+# ── Source-specific controls ──
 if source == "kline":
     kline_interval = st.sidebar.selectbox(
         "K-line Interval",
@@ -82,9 +145,10 @@ if source == "kline":
         key="kline_interval_select",
         help="Candle interval for kline-based profile.",
     )
-    tick_max_trades = None   # not used
-    tick_use_cache = False   # not used
-else:
+    tick_max_trades = None
+    tick_use_cache = False
+
+elif source == "tick":
     kline_interval = "1h"  # not used
 
     _LIMIT_OPTIONS = [100_000, 200_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 0]
@@ -156,34 +220,47 @@ else:
             except Exception as exc:
                 st.sidebar.error(f"Estimation failed: {exc}")
 
-num_bins = st.sidebar.slider(
-    "Price Bins",
-    min_value=30,
-    max_value=200,
-    value=100,
-    step=10,
-    help="Number of equal-width price buckets.",
-)
+else:  # yahoo
+    yahoo_interval_options = YAHOO_INTRADAY_INTERVALS + YAHOO_DAILY_INTERVALS
+    kline_interval = st.sidebar.selectbox(
+        "K-line Interval",
+        options=yahoo_interval_options,
+        index=2,  # default 5m
+        key="yahoo_interval_select",
+        help="Candle interval. Intraday (1m-1h): ~7d (1m) to ~60d (5m+) history. "
+        "Daily+ (1d, 1wk): up to years of history.",
+    )
+    tick_max_trades = None
+    tick_use_cache = False
 
-va_pct = st.sidebar.slider(
-    "Value Area %",
-    min_value=50,
-    max_value=90,
-    value=70,
-    step=5,
-    help="Percentage of total volume considered the 'value area'.",
-) / 100.0
+    if kline_interval in ("1m", "2m") and timeframe in ("3d", "5d"):
+        st.sidebar.warning(
+            f"**{kline_interval}** interval only provides ~7 days of data. "
+            "For best results, use a shorter window or a coarser interval."
+        )
+
+    st.sidebar.caption(
+        "US stocks trade 9:30 AM–4:00 PM ET, Mon–Fri. "
+        "No data outside market hours or on holidays."
+    )
 
 # ── Data Loading ──────────────────────────────────────────────────
 
-st.title("Volume Profile: BTCUSDT vs ETHUSDT")
-if anchor_date == today:
+if source == "yahoo":
+    symbols_display = " vs ".join(SYMBOLS)
+    st.title(f"Volume Profile: {symbols_display}")
+else:
+    st.title("Volume Profile: BTCUSDT vs ETHUSDT")
+
+if source != "yahoo" and anchor_date == today:
     window_desc = f"last **{timeframe}** (from now)"
+elif source == "yahoo" and anchor_date == today:
+    window_desc = f"**{timeframe}** (trading day **{anchor_date}**, may be in-progress)"
 else:
     window_desc = f"**{timeframe}** ending **{anchor_date}**"
 st.caption(
     f"Source: **{source.upper()}** · Window: {window_desc}"
-    + (f" · Interval: **{kline_interval}**" if source == "kline" else "")
+    + (f" · Interval: **{kline_interval}**" if source in ("kline", "yahoo") else "")
     + f" · Bins: **{num_bins}** · VA: **{int(va_pct*100)}%**"
 )
 
@@ -192,44 +269,69 @@ st.divider()
 
 @st.cache_data(ttl=60, show_spinner=False)
 def _load(symbol, src, tf, interval, tick_cap, anchor_ms, cache_enabled):
+    if src == "yahoo":
+        return load_yahoo_data(symbol, src, tf, interval,
+                               anchor_end_ms=anchor_ms)
     return load_data(symbol, src, tf, interval,
                      tick_max_trades=tick_cap, anchor_end_ms=anchor_ms,
                      use_cache=cache_enabled)
 
 
-col1, col2 = st.columns(2)
+# Dynamic column layout (1 or 2 symbols)
+if len(SYMBOLS) == 2:
+    cols = st.columns(2)
+elif len(SYMBOLS) == 1:
+    cols = [st.container()]
+else:
+    cols = st.columns(len(SYMBOLS))
 
 results = {}
 dataframes = {}
 
-# Load both symbols concurrently with a shared rate limiter.
-_load_msg = f"Loading BTCUSDT & ETHUSDT {source} data..."
-if source == "tick":
+# Loading message
+if source == "yahoo":
+    _load_msg = f"Loading {', '.join(SYMBOLS)} from Yahoo Finance..."
+elif source == "tick":
+    _load_msg = f"Loading BTCUSDT & ETHUSDT tick data..."
     if tick_max_trades == 0:
         _load_msg += " (no limit)"
     elif tick_max_trades >= 1_000_000:
         _load_msg += f" (up to {tick_max_trades:,} trades)"
     elif tick_max_trades >= 500_000:
         _load_msg += f" (up to {tick_max_trades:,} trades)"
+else:
+    _load_msg = f"Loading BTCUSDT & ETHUSDT kline data..."
 
 with st.spinner(_load_msg):
-    with ThreadPoolExecutor(max_workers=2) as _pool:
-        _futs = {
-            _pool.submit(
-                _load, sym, source, timeframe, kline_interval,
-                tick_max_trades, anchor_end_ms, tick_use_cache,
-            ): sym
-            for sym in SYMBOLS
-        }
+    if source == "yahoo":
+        # Sequential loading — yfinance is not thread-safe
         _loaded: dict = {}
-        for _fut in as_completed(_futs):
-            _sym = _futs[_fut]
+        for i, sym in enumerate(SYMBOLS):
             try:
-                _loaded[_sym] = _fut.result()
+                _loaded[sym] = _load(sym, source, timeframe, kline_interval,
+                                     tick_max_trades, anchor_end_ms, tick_use_cache)
             except Exception as _exc:
-                _loaded[_sym] = _exc
+                _loaded[sym] = _exc
+            if i < len(SYMBOLS) - 1:
+                time.sleep(1.0)  # rate-limit between calls
+    else:
+        with ThreadPoolExecutor(max_workers=2) as _pool:
+            _futs = {
+                _pool.submit(
+                    _load, sym, source, timeframe, kline_interval,
+                    tick_max_trades, anchor_end_ms, tick_use_cache,
+                ): sym
+                for sym in SYMBOLS
+            }
+            _loaded = {}
+            for _fut in as_completed(_futs):
+                _sym = _futs[_fut]
+                try:
+                    _loaded[_sym] = _fut.result()
+                except Exception as _exc:
+                    _loaded[_sym] = _exc
 
-for col, sym in zip([col1, col2], SYMBOLS):
+for col, sym in zip(cols, SYMBOLS):
     with col:
         try:
             df_or_err = _loaded[sym]
@@ -237,16 +339,30 @@ for col, sym in zip([col1, col2], SYMBOLS):
                 raise df_or_err
             df = df_or_err
             if df.empty:
-                st.error(f"No {sym} data returned from Binance. Try a shorter window.")
+                if source == "yahoo":
+                    dow = anchor_date.strftime("%A")
+                    if dow in ("Saturday", "Sunday"):
+                        st.error(
+                            f"No {sym} data — {dow} (market closed). "
+                            "Pick a weekday anchor date."
+                        )
+                    else:
+                        st.error(
+                            f"No {sym} data returned. "
+                            "Check the ticker symbol or try a shorter window."
+                        )
+                else:
+                    st.error(f"No {sym} data returned from Binance. Try a shorter window.")
                 results[sym] = None
                 continue
 
             dataframes[sym] = df
-            result = calculate(df, source=source, num_bins=num_bins, value_area_pct=va_pct)
+            result = calculate(df, source=source if source != "yahoo" else "kline",
+                               num_bins=num_bins, value_area_pct=va_pct)
             results[sym] = result
 
             # Data coverage display
-            ts_col = "open_time" if source == "kline" else "timestamp"
+            ts_col = "open_time" if source in ("kline", "yahoo") else "timestamp"
             actual_start = df[ts_col].min()
             actual_end = df[ts_col].max()
             row_count = len(df)
@@ -264,7 +380,7 @@ for col, sym in zip([col1, col2], SYMBOLS):
                         f"Time span: {actual_start.strftime('%m-%d %H:%M')} → "
                         f"{actual_end.strftime('%m-%d %H:%M')} "
                         f"({covered_h:.1f}h, with gaps between parallel slices).\n\n"
-                        f"↳ Increase 'Tick trade limit' or switch to K-line for complete coverage."
+                        "↳ Increase 'Tick trade limit' or switch to K-line for complete coverage."
                     )
                 else:
                     st.caption(
@@ -272,8 +388,26 @@ for col, sym in zip([col1, col2], SYMBOLS):
                         f"{actual_start.strftime('%m-%d %H:%M')} → "
                         f"{actual_end.strftime('%m-%d %H:%M')}"
                     )
+            elif source == "yahoo":
+                trading_hours = (actual_end - actual_start).total_seconds() / 3600
+                scaled = bool(df.attrs.get("volume_scaled", False))
+                ref_vol = df.attrs.get("daily_reference_vol")
+                vol_msg = ""
+                if scaled and ref_vol is not None:
+                    vol_msg = (
+                        f" · Volume scaled to daily reference "
+                        f"({ref_vol:,.0f})"
+                    )
+                elif ref_vol is not None:
+                    vol_msg = f" · Vol matches 1d reference ({ref_vol:,.0f})"
+                st.caption(
+                    f"Full window · {row_count:,} candles · "
+                    f"{actual_start.strftime('%m-%d %H:%M')} → "
+                    f"{actual_end.strftime('%m-%d %H:%M')}"
+                    f" ({trading_hours:.1f}h, market-hours only)"
+                    + vol_msg
+                )
             else:
-                # kline — always complete thanks to pagination
                 st.caption(
                     f"Full window · {row_count:,} candles · "
                     f"{actual_start.strftime('%m-%d %H:%M')} → "
@@ -301,9 +435,20 @@ for col, sym in zip([col1, col2], SYMBOLS):
             st.error(f"Failed to load {sym}: {e}")
             results[sym] = None
 
+# ── Auto price format based on magnitude ──
+def _price_fmt(poc_price):
+    if poc_price >= 1000:
+        return ".1f"
+    elif poc_price >= 1:
+        return ".2f"
+    elif poc_price >= 0.1:
+        return ".4f"
+    else:
+        return ".6f"
+
 # ── Charts ────────────────────────────────────────────────────────
 
-for col, sym in zip([col1, col2], SYMBOLS):
+for col, sym in zip(cols, SYMBOLS):
     result = results.get(sym)
     if result is None:
         continue
@@ -313,7 +458,7 @@ for col, sym in zip([col1, col2], SYMBOLS):
 
         # Metrics row
         m1, m2, m3, m4 = st.columns(4)
-        price_fmt = ".2f" if sym == "ETHUSDT" else ".2f"
+        price_fmt = _price_fmt(result["poc_price"])
         m1.metric("POC", f"${result['poc_price']:{price_fmt}}")
         m2.metric("VAH", f"${result['vah_price']:{price_fmt}}")
         m3.metric("VAL", f"${result['val_price']:{price_fmt}}")
@@ -376,11 +521,13 @@ for col, sym in zip([col1, col2], SYMBOLS):
                 annotation_font_color="orange",
             )
 
+        yaxis_title = "Price (USD)" if source == "yahoo" else "Price (USDT)"
+
         fig.update_layout(
             height=500,
             margin=dict(l=10, r=10, t=10, b=10),
             xaxis_title="Volume",
-            yaxis_title="Price (USDT)",
+            yaxis_title=yaxis_title,
             showlegend=False,
             bargap=0,
             paper_bgcolor="rgba(0,0,0,0)",
@@ -389,12 +536,10 @@ for col, sym in zip([col1, col2], SYMBOLS):
 
         st.plotly_chart(fig, use_container_width=True, key=f"chart_{sym}")
 
-# ── Cross-source comparison (always load kline for reference) ──
+# ── Cross-source comparison (Binance only) ──
 
 kline_profiles: dict = {}
 if source == "tick":
-    # Load kline data for comparison (fast, ~1-2s, sequential to avoid
-    # Streamlit ScriptRunContext warnings from ThreadPoolExecutor).
     _comp_interval = "1m"
     with st.spinner("Loading kline data for cross-source comparison..."):
         for sym in SYMBOLS:
@@ -408,8 +553,7 @@ if source == "tick":
                     )
             except Exception:
                 kline_profiles[sym] = None
-else:
-    # Primary is kline — results already hold the kline profiles.
+elif source == "kline":
     kline_profiles = {sym: results.get(sym) for sym in SYMBOLS}
 
 # ── Comparison Summary ──────────────────────────────────────────
@@ -420,10 +564,7 @@ if all(r is not None for r in results.values()):
     st.divider()
     st.subheader("Comparison Summary")
 
-    r_btc = results["BTCUSDT"]
-    r_eth = results["ETHUSDT"]
-
-    # ── Cross-source POC/VAH/VAL table ──
+    # ── Cross-source POC/VAH/VAL table (tick vs kline) ──
     if tick_profiles is not None:
         st.markdown("**Tick vs K-line — POC / VAH / VAL**")
         for sym in SYMBOLS:
@@ -432,7 +573,7 @@ if all(r is not None for r in results.values()):
             if tp is None or kp is None:
                 st.write(f"**{sym}**: N/A")
                 continue
-            price_fmt = ".2f" if sym == "ETHUSDT" else ".2f"
+            price_fmt = _price_fmt(tp["poc_price"])
             rows = []
             for label, key in [("POC", "poc_price"), ("VAH", "vah_price"), ("VAL", "val_price")]:
                 tv = tp[key]
@@ -451,36 +592,41 @@ if all(r is not None for r in results.values()):
                 rows, use_container_width=True, hide_index=True,
             )
     else:
+        # POC/VAH/VAL text summary
         st.markdown("**POC / VAH / VAL**")
-        kp_btc = kline_profiles.get("BTCUSDT")
-        kp_eth = kline_profiles.get("ETHUSDT")
-        if kp_btc and kp_eth:
-            st.write(f"BTC: POC ${kp_btc['poc_price']:,.2f}  |  "
-                     f"VAH ${kp_btc['vah_price']:,.2f}  |  "
-                     f"VAL ${kp_btc['val_price']:,.2f}")
-            st.write(f"ETH: POC ${kp_eth['poc_price']:,.2f}  |  "
-                     f"VAH ${kp_eth['vah_price']:,.2f}  |  "
-                     f"VAL ${kp_eth['val_price']:,.2f}")
+        for sym, r in results.items():
+            if r is None:
+                continue
+            price_fmt = _price_fmt(r["poc_price"])
+            st.write(
+                f"{sym}: POC ${r['poc_price']:{price_fmt}}  |  "
+                f"VAH ${r['vah_price']:{price_fmt}}  |  "
+                f"VAL ${r['val_price']:{price_fmt}}"
+            )
 
     # ── Metrics row ──
     comp_col1, comp_col2, comp_col3, comp_col4 = st.columns(4)
 
     with comp_col1:
         st.markdown("**POC (Point of Control)**")
-        st.write(f"BTC: ${r_btc['poc_price']:,.2f}")
-        st.write(f"ETH: ${r_eth['poc_price']:,.2f}")
+        for sym, r in results.items():
+            if r is not None:
+                price_fmt = _price_fmt(r["poc_price"])
+                st.write(f"{sym}: ${r['poc_price']:{price_fmt}}")
 
     with comp_col2:
         st.markdown("**Value Area Width**")
-        btc_va_w = r_btc["vah_price"] - r_btc["val_price"]
-        eth_va_w = r_eth["vah_price"] - r_eth["val_price"]
-        st.write(f"BTC: ${btc_va_w:,.2f} ({btc_va_w/r_btc['poc_price']*100:.3f}%)")
-        st.write(f"ETH: ${eth_va_w:,.2f} ({eth_va_w/r_eth['poc_price']*100:.3f}%)")
+        for sym, r in results.items():
+            if r is not None:
+                va_w = r["vah_price"] - r["val_price"]
+                price_fmt = _price_fmt(r["poc_price"])
+                st.write(f"{sym}: ${va_w:{price_fmt}} ({va_w/r['poc_price']*100:.3f}%)")
 
     with comp_col3:
         st.markdown("**Total Volume**")
-        st.write(f"BTC: {r_btc['total_volume']:,.0f}")
-        st.write(f"ETH: {r_eth['total_volume']:,.0f}")
+        for sym, r in results.items():
+            if r is not None:
+                st.write(f"{sym}: {r['total_volume']:,.0f}")
 
     with comp_col4:
         st.markdown("**Rows / Cap**")
@@ -489,8 +635,8 @@ if all(r is not None for r in results.values()):
                 n = len(df)
                 if source == "tick":
                     cap_str = "∞" if tick_max_trades == 0 else f"{tick_max_trades:,}"
-                    st.write(f"{sym[:3]}: {n:,} / {cap_str}")
+                    st.write(f"{sym}: {n:,} / {cap_str}")
                 else:
-                    st.write(f"{sym[:3]}: {n:,} candles")
+                    st.write(f"{sym}: {n:,} candles")
             else:
-                st.write(f"{sym[:3]}: N/A")
+                st.write(f"{sym}: N/A")
