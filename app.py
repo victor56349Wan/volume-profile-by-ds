@@ -2,11 +2,15 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
+import json
 import time
 
+import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 import plotly.graph_objects as go
+import plotly.io as pio
 
 from src.binance_loader import (
     TICK_PARALLEL_SLICES,
@@ -39,6 +43,401 @@ st.markdown("""
 
 COLOR_PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]
 
+
+def hex_to_rgba(hex_color: str, alpha: float) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+def build_chart_figure(chart_df, result, base_hex, yaxis_title, vp_position, show_volume_bars, vp_opacity=1.0):
+    n_candles = len(chart_df)
+    x_indices = np.arange(n_candles)
+    x_labels = chart_df["open_time"].dt.strftime("%m-%d %H:%M").values
+
+    tick_step = max(1, n_candles // 10)
+    tick_indices = x_indices[::tick_step]
+    tick_texts = x_labels[::tick_step]
+
+    candle_up = np.where(
+        chart_df["Close"].values >= chart_df["Open"].values, "#26a69a", "#ef5350"
+    )
+
+    _dt_fmt = chart_df["open_time"].dt.strftime("%Y-%m-%d %H:%M").values
+
+    # Hover text: row 1 = O/H/L/C, row 2 = Volume
+    _cs_hover = [
+        (
+            f"<b>{dt}</b><br>"
+            f"<span style='color:#888'>O</span> {o:,.2f}  "
+            f"<span style='color:#888'>H</span> {h:,.2f}  "
+            f"<span style='color:#888'>L</span> {l:,.2f}  "
+            f"<span style='color:#888'>C</span> {c:,.2f}<br>"
+            f"<span style='color:#888'>Vol</span> {v:,.0f}"
+        )
+        for dt, o, h, l, c, v in zip(
+            _dt_fmt,
+            chart_df["Open"].values,
+            chart_df["High"].values,
+            chart_df["Low"].values,
+            chart_df["Close"].values,
+            chart_df["Volume"].values,
+        )
+    ]
+
+    fig = go.Figure()
+
+    fig.add_trace(
+        go.Candlestick(
+            x=x_indices,
+            open=chart_df["Open"],
+            high=chart_df["High"],
+            low=chart_df["Low"],
+            close=chart_df["Close"],
+            name="Price",
+            xaxis="x",
+            yaxis="y",
+            increasing_line_color="#26a69a",
+            decreasing_line_color="#ef5350",
+            showlegend=False,
+            text=_cs_hover,
+            hoverinfo="text",
+            hoverlabel=dict(
+                bgcolor="rgba(20,20,30,0.92)",
+                bordercolor="rgba(128,128,128,0.3)",
+                font=dict(color="#ddd", size=12, family="monospace"),
+                align="left",
+            ),
+        )
+    )
+
+    if show_volume_bars:
+        fig.add_trace(
+            go.Bar(
+                x=x_indices,
+                y=chart_df["Volume"],
+                marker_color=candle_up,
+                marker_opacity=0.5,
+                name="Volume",
+                xaxis="x",
+                yaxis="y2",
+                showlegend=False,
+                customdata=_dt_fmt,
+                hovertemplate="%{customdata}<br>Vol: %{y:,.0f}<extra></extra>",
+            )
+        )
+
+    if vp_position != "off" and result is not None:
+        bin_centers = result["bin_centers"]
+        profile = result["volume_profile"]
+        bin_edges = result["bin_edges"]
+        num_bins_actual = len(profile)
+        poc_index = result["poc_index"]
+
+        val_price = result["val_price"]
+        vah_price = result["vah_price"]
+        val_bin = int(np.searchsorted(bin_edges, val_price, side="right") - 1)
+        vah_bin = int(np.searchsorted(bin_edges, vah_price, side="right") - 1)
+        val_bin = max(0, min(val_bin, num_bins_actual - 1))
+        vah_bin = max(0, min(vah_bin, num_bins_actual - 1))
+
+        poc_color = hex_to_rgba(base_hex, min(1.0, 0.90 * vp_opacity))
+        va_color = hex_to_rgba(base_hex, min(1.0, 0.45 * vp_opacity))
+        outside_color = hex_to_rgba(base_hex, min(1.0, 0.20 * vp_opacity))
+
+        bar_colors = np.array([outside_color] * num_bins_actual, dtype=object)
+        if val_bin <= vah_bin:
+            va_mask = np.zeros(num_bins_actual, dtype=bool)
+            va_mask[val_bin : vah_bin + 1] = True
+            bar_colors[va_mask] = va_color
+        bar_colors[poc_index] = poc_color
+
+        vp_x = -profile.astype(float) if vp_position == "right" else profile.astype(float)
+
+        fig.add_trace(
+            go.Bar(
+                x=vp_x,
+                y=bin_centers,
+                orientation="h",
+                marker_color=bar_colors,
+                marker_opacity=1.0,
+                name="Volume Profile",
+                xaxis="x2",
+                yaxis="y",
+                showlegend=False,
+                hovertemplate="Price: %{y:,.2f}<br>Vol: %{customdata:,.0f}<extra></extra>",
+                customdata=profile,
+            )
+        )
+
+        price_fmt = ".2f"
+        poc = result["poc_price"]
+        fig.add_hline(
+            y=poc,
+            line_dash="dash",
+            line_color="red",
+            line_width=1.5,
+            annotation_text=f" POC {poc:{price_fmt}}",
+            annotation_position="top right",
+            annotation_font_color="red",
+            annotation_font_size=10,
+        )
+
+        fig.add_hrect(
+            y0=result["val_price"],
+            y1=result["vah_price"],
+            fillcolor="orange",
+            opacity=0.10,
+            line_width=0,
+            name="Value Area",
+        )
+
+        for label, y_pos in [
+            (f"VAH {result['vah_price']:{price_fmt}}", result["vah_price"]),
+            (f"VAL {result['val_price']:{price_fmt}}", result["val_price"]),
+        ]:
+            fig.add_hline(
+                y=y_pos,
+                line_dash="dot",
+                line_color="orange",
+                line_width=1,
+                annotation_text=label,
+                annotation_position="right",
+                annotation_font_size=9,
+                annotation_font_color="orange",
+            )
+
+    main_y_domain = [0.30, 1.0] if show_volume_bars else [0.0, 1.0]
+
+    # Crosshair spike style — x snaps to candle, y follows cursor
+    x_spike = dict(
+        showspikes=True, spikemode="across", spikesnap="data",
+        spikecolor="rgba(180,180,180,0.55)", spikethickness=1.5, spikedash="solid",
+    )
+    y_spike = dict(
+        showspikes=True, spikemode="across", spikesnap="cursor",
+        spikecolor="rgba(180,180,180,0.55)", spikethickness=1.5, spikedash="solid",
+    )
+
+    axis_config = dict(
+        xaxis=dict(
+            domain=[0.0, 1.0],
+            anchor="y",
+            rangeslider_visible=False,
+            showgrid=True,
+            gridcolor="rgba(128,128,128,0.15)",
+            title="",
+            tickvals=tick_indices.tolist(),
+            ticktext=tick_texts.tolist(),
+            **x_spike,
+        ),
+        yaxis=dict(
+            domain=main_y_domain,
+            anchor="x",
+            title=yaxis_title,
+            showgrid=True,
+            gridcolor="rgba(128,128,128,0.15)",
+            side="right",
+            **y_spike,
+        ),
+    )
+
+    if vp_position != "off" and result is not None:
+        max_p = float(result["volume_profile"].max())
+        if max_p <= 0:
+            max_p = 1.0
+        vp_range_max = max_p * 4.0
+        vp_x_range = [-vp_range_max, 0.0] if vp_position == "right" else [0.0, vp_range_max]
+
+        axis_config["xaxis2"] = dict(
+            domain=[0.0, 1.0],
+            overlaying="x",
+            anchor="y",
+            range=vp_x_range,
+            showgrid=False,
+            zeroline=False,
+            showticklabels=False,
+            title="",
+        )
+
+    if show_volume_bars:
+        axis_config["yaxis2"] = dict(
+            domain=[0.0, 0.27],
+            anchor="x",
+            title="",
+            showgrid=False,
+            showticklabels=False,
+        )
+
+    fig.update_layout(axis_config)
+    fig.update_layout(
+        height=600,
+        margin=dict(l=10, r=10, t=10, b=10),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        hovermode="closest",
+        bargap=0,
+        xaxis_rangeslider_visible=False,
+    )
+
+    return fig
+
+
+def render_interactive_chart(fig, chart_df, height=620, key="chart"):
+    """Render chart with fixed corner info panel, crosshair, arrow-key nav."""
+    # Prepare per-candle data for JS
+    _dt = chart_df["open_time"].dt.strftime("%Y-%m-%d %H:%M")
+    candles = []
+    for i in range(len(chart_df)):
+        candles.append({
+            "dt": _dt.iloc[i],
+            "o": round(float(chart_df["Open"].iloc[i]), 2),
+            "h": round(float(chart_df["High"].iloc[i]), 2),
+            "l": round(float(chart_df["Low"].iloc[i]), 2),
+            "c": round(float(chart_df["Close"].iloc[i]), 2),
+            "v": int(chart_df["Volume"].iloc[i]),
+        })
+
+    html = (r"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+    <style>
+    #chart-wrap-""" + key + r""" {
+        position: relative; width: 100%; height: """ + str(height) + r"""px;
+    }
+    #chart-""" + key + r""" {
+        width: 100%; height: 100%;
+    }
+    #info-panel-""" + key + r""" {
+        position: absolute; top: 14px; left: 14px; display: none;
+        background: rgba(20,20,30,0.90); color: #ddd;
+        font-family: 'Courier New', monospace; font-size: 13px;
+        padding: 8px 14px; border-radius: 6px;
+        border: 1px solid rgba(128,128,128,0.3);
+        z-index: 10; pointer-events: none; line-height: 1.55;
+        min-width: 230px;
+    }
+    #info-panel-""" + key + r""" .label { color: #999; }
+    #info-panel-""" + key + r""" .dt   { font-size: 14px; font-weight: bold; color: #fff; }
+    </style>
+    </head>
+    <body style="margin:0;padding:0;background:transparent;outline:none;" tabindex="0">
+    <div id="chart-wrap-""" + key + r"""">
+        <div id="chart-""" + key + r""""></div>
+        <div id="info-panel-""" + key + r"""">
+            <div class="dt"></div>
+            <div class="ohlc"></div>
+            <div class="vol"></div>
+        </div>
+    </div>
+    <script>
+    (function() {
+        var figData = __FIG_JSON__;
+        var candles = __CANDLES_JSON__;
+        var currentIdx = -1;
+
+        Plotly.newPlot('chart-""" + key + r"""', figData.data, figData.layout, {
+            responsive: true,
+            displayModeBar: false,
+        });
+
+        var plotEl = document.getElementById('chart-""" + key + r"""');
+        var panel = document.getElementById('info-panel-""" + key + r"""');
+        var chartWrap = document.getElementById('chart-wrap-""" + key + r"""');
+
+        function fmt(n, dec) {
+            return n.toLocaleString('en-US', {minimumFractionDigits: dec, maximumFractionDigits: dec});
+        }
+        function fmtVol(n) {
+            if (n >= 1e9) return (n/1e9).toFixed(2) + 'B';
+            if (n >= 1e6) return (n/1e6).toFixed(2) + 'M';
+            if (n >= 1e3) return (n/1e3).toFixed(1) + 'K';
+            return n.toLocaleString('en-US');
+        }
+
+        function updatePanel(idx) {
+            if (idx < 0 || idx >= candles.length) {
+                panel.style.display = 'none';
+                return;
+            }
+            var c = candles[idx];
+            currentIdx = idx;
+            panel.querySelector('.dt').textContent = c.dt;
+            panel.querySelector('.ohlc').innerHTML =
+                '<span class="label">O</span> ' + fmt(c.o, 2) + '  ' +
+                '<span class="label">H</span> ' + fmt(c.h, 2) + '  ' +
+                '<span class="label">L</span> ' + fmt(c.l, 2) + '  ' +
+                '<span class="label">C</span> ' + fmt(c.c, 2);
+            panel.querySelector('.vol').innerHTML =
+                '<span class="label">Vol</span> ' + fmtVol(c.v);
+            panel.style.display = 'block';
+        }
+
+        function moveTo(idx) {
+            if (idx < 0 || idx >= candles.length) return;
+            updatePanel(idx);
+            Plotly.Fx.hover('chart-""" + key + r"""', [
+                {curveNumber: 0, pointNumber: idx}
+            ]);
+        }
+
+        // Click anywhere on chart to focus for keyboard events
+        chartWrap.addEventListener('click', function() {
+            document.body.focus();
+        });
+
+        // Hover on candlestick or volume bars -> update panel
+        plotEl.on('plotly_hover', function(evt) {
+            if (evt.points && evt.points.length > 0) {
+                var p = evt.points[0];
+                // Only for traces with x = candle indices (not VP horizontal bars)
+                if (p.curveNumber === 0 || (p.data && p.data.orientation !== 'h')) {
+                    updatePanel(p.pointNumber);
+                }
+            }
+        });
+
+        // Mousemove: follow vertical crosshair, update panel for nearest candle
+        var lastMoveIdx = -1;
+        chartWrap.addEventListener('mousemove', function(e) {
+            var svg = plotEl.querySelector('.main-svg');
+            if (!svg) return;
+            var rect = svg.getBoundingClientRect();
+            var xPx = e.clientX - rect.left;
+            if (xPx < 0 || xPx > rect.width) return;
+            var xRange = plotEl._fullLayout.xaxis.range;
+            var xVal = xRange[0] + (xPx / rect.width) * (xRange[1] - xRange[0]);
+            var idx = Math.round(xVal);
+            if (idx >= 0 && idx < candles.length && idx !== lastMoveIdx) {
+                lastMoveIdx = idx;
+                updatePanel(idx);
+            }
+        });
+
+        // Arrow-key navigation
+        window.addEventListener('keydown', function(e) {
+            if (e.key === 'ArrowLeft' && currentIdx > 0) {
+                e.preventDefault();
+                moveTo(currentIdx - 1);
+            } else if (e.key === 'ArrowRight' && currentIdx < candles.length - 1) {
+                e.preventDefault();
+                moveTo(currentIdx + 1);
+            }
+        });
+
+        // Auto-show last candle on load
+        setTimeout(function() { moveTo(candles.length - 1); }, 600);
+    })();
+    </script>
+    </body>
+    </html>
+    """).replace("__FIG_JSON__", pio.to_json(fig)).replace("__CANDLES_JSON__", json.dumps(candles))
+
+    components.html(html, height=height + 24, scrolling=False)
+
+
 # ── Sidebar Controls ──────────────────────────────────────────────
 
 st.sidebar.title("Controls")
@@ -61,6 +460,7 @@ num_bins = st.sidebar.slider(
     max_value=200,
     value=100,
     step=10,
+    key="vp_price_bins",
     help="Number of equal-width price buckets.",
 )
 
@@ -70,6 +470,7 @@ va_pct = st.sidebar.slider(
     max_value=90,
     value=70,
     step=5,
+    key="vp_value_area_pct",
     help="Percentage of total volume considered the 'value area'.",
 ) / 100.0
 
@@ -78,6 +479,7 @@ if source == "yahoo":
     ticker_input = st.sidebar.text_input(
         "Stock Tickers",
         value="AAPL, MSFT",
+        key="yahoo_tickers",
         help="Enter 1-2 US stock tickers, comma-separated (e.g., AAPL, MSFT).",
     )
     SYMBOLS = [t.strip().upper() for t in ticker_input.split(",") if t.strip()]
@@ -85,8 +487,19 @@ if source == "yahoo":
         SYMBOLS = ["AAPL"]
     COLORS = {sym: COLOR_PALETTE[i % len(COLOR_PALETTE)] for i, sym in enumerate(SYMBOLS)}
 else:
-    SYMBOLS = ["BTCUSDT", "ETHUSDT"]
-    COLORS = {"BTCUSDT": "#F7931A", "ETHUSDT": "#627EEA"}
+    ticker_input = st.sidebar.text_input(
+        "Crypto Tickers",
+        value="BTCUSDT",
+        key="crypto_tickers",
+        help="Enter 1-2 Binance tickers, comma-separated (e.g., BTCUSDT, ETHUSDT).",
+    )
+    SYMBOLS = [t.strip().upper() for t in ticker_input.split(",") if t.strip()]
+    if not SYMBOLS:
+        SYMBOLS = ["BTCUSDT"]
+    default_colors = {"BTCUSDT": "#F7931A", "ETHUSDT": "#627EEA"}
+    COLORS = {}
+    for sym in SYMBOLS:
+        COLORS[sym] = default_colors.get(sym, COLOR_PALETTE[len(COLORS) % len(COLOR_PALETTE)])
 
 # ── Timeframe (source-dependent) ──
 if source == "yahoo":
@@ -149,7 +562,13 @@ if source == "kline":
     tick_use_cache = False
 
 elif source == "tick":
-    kline_interval = "1h"  # not used
+    kline_interval = st.sidebar.selectbox(
+        "Chart K-line Interval",
+        options=["1s", "1m", "5m", "15m", "1h"],
+        index=1,
+        key="tick_chart_kline_interval",
+        help="Candle interval for the candlestick chart (VP uses tick data).",
+    )
 
     _LIMIT_OPTIONS = [100_000, 200_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 0]
     _LIMIT_LABELS = {0: "No limit"}
@@ -244,6 +663,38 @@ else:  # yahoo
         "No data outside market hours or on holidays."
     )
 
+st.sidebar.divider()
+st.sidebar.subheader("Display")
+
+vp_position = st.sidebar.radio(
+    "Volume Profile Position",
+    options=["right", "left", "off"],
+    index=0,
+    format_func=lambda x: {
+        "right": "Right side (overlay)",
+        "left": "Left side (overlay)",
+        "off": "Hidden",
+    }[x],
+    help="Show the volume profile on the left or right of the candles, or hide it.",
+)
+
+show_volume_bars = st.sidebar.checkbox(
+    "Show volume bars below candles",
+    value=True,
+    help="Display per-candle volume as colored bars beneath the chart.",
+)
+
+vp_opacity = st.sidebar.slider(
+    "VP Color Intensity",
+    min_value=0.3,
+    max_value=1.5,
+    value=1.0,
+    step=0.1,
+    key="vp_opacity",
+    help="Scale the volume profile color opacity. "
+    "1.0 = default, <1.0 = more transparent, >1.0 = more saturated.",
+)
+
 # ── Data Loading ──────────────────────────────────────────────────
 
 if source == "yahoo":
@@ -260,7 +711,11 @@ else:
     window_desc = f"**{timeframe}** ending **{anchor_date}**"
 st.caption(
     f"Source: **{source.upper()}** · Window: {window_desc}"
-    + (f" · Interval: **{kline_interval}**" if source in ("kline", "yahoo") else "")
+    + (
+        f" · Chart Interval: **{kline_interval}**"
+        if source == "tick"
+        else (f" · Interval: **{kline_interval}**" if source in ("kline", "yahoo") else "")
+    )
     + f" · Bins: **{num_bins}** · VA: **{int(va_pct*100)}%**"
 )
 
@@ -351,6 +806,14 @@ for col, sym in zip(cols, SYMBOLS):
                             f"No {sym} data returned. "
                             "Check the ticker symbol or try a shorter window."
                         )
+                elif source == "tick":
+                    st.warning(
+                        f"No {sym} tick data returned from Binance. "
+                        "The chart can still render if kline data is available."
+                    )
+                    dataframes[sym] = df
+                    results[sym] = None
+                    continue
                 else:
                     st.error(f"No {sym} data returned from Binance. Try a shorter window.")
                 results[sym] = None
@@ -448,93 +911,63 @@ def _price_fmt(poc_price):
 
 # ── Charts ────────────────────────────────────────────────────────
 
-for col, sym in zip(cols, SYMBOLS):
-    result = results.get(sym)
-    if result is None:
-        continue
+valid_results = {sym: r for sym, r in results.items() if r is not None}
 
+for col, sym in zip(cols, SYMBOLS):
     with col:
+        profile_df = dataframes.get(sym)
+        if profile_df is None:
+            st.error(f"No {sym} data returned. Try a shorter window.")
+            continue
+
+        if source == "tick":
+            try:
+                chart_df = _load(sym, "kline", timeframe, kline_interval, None, anchor_end_ms, False)
+            except Exception as _exc:
+                st.error(f"Failed to load chart kline for {sym}: {_exc}")
+                continue
+        else:
+            chart_df = profile_df
+
+        if chart_df.empty:
+            st.error(f"No chart data returned for {sym}. Try a shorter window.")
+            continue
+
+        result = results.get(sym)
         st.subheader(sym)
 
-        # Metrics row
-        m1, m2, m3, m4 = st.columns(4)
-        price_fmt = _price_fmt(result["poc_price"])
-        m1.metric("POC", f"${result['poc_price']:{price_fmt}}")
-        m2.metric("VAH", f"${result['vah_price']:{price_fmt}}")
-        m3.metric("VAL", f"${result['val_price']:{price_fmt}}")
-        m4.metric("Total Vol", f"{result['total_volume']:,.0f}")
-
-        # Volume profile chart
-        fig = go.Figure()
-
-        bin_centers = result["bin_centers"]
-        profile = result["volume_profile"]
-        bar_height = bin_centers[1] - bin_centers[0]
-
-        fig.add_trace(
-            go.Bar(
-                x=profile,
-                y=bin_centers,
-                orientation="h",
-                marker_color=COLORS[sym],
-                marker_opacity=0.75,
-                name="Volume",
-                hovertemplate="Price: %{y:,.2f}<br>Volume: %{x:,.0f}<extra></extra>",
-            )
-        )
-
-        # POC line
-        poc = result["poc_price"]
-        fig.add_hline(
-            y=poc,
-            line_dash="dash",
-            line_color="red",
-            line_width=1.5,
-            annotation_text=f" POC {poc:{price_fmt}}",
-            annotation_position="top right",
-            annotation_font_color="red",
-        )
-
-        # Value Area band
-        fig.add_hrect(
-            y0=result["val_price"],
-            y1=result["vah_price"],
-            fillcolor="orange",
-            opacity=0.15,
-            line_width=0,
-            name="Value Area",
-        )
-
-        # Annotate VA boundaries
-        for label, y_pos in [
-            (f"VAH {result['vah_price']:{price_fmt}}", result["vah_price"]),
-            (f"VAL {result['val_price']:{price_fmt}}", result["val_price"]),
-        ]:
-            fig.add_hline(
-                y=y_pos,
-                line_dash="dot",
-                line_color="orange",
-                line_width=1,
-                annotation_text=label,
-                annotation_position="right",
-                annotation_font_size=9,
-                annotation_font_color="orange",
-            )
+        if result is not None:
+            m1, m2, m3, m4, m5 = st.columns(5)
+            price_fmt = _price_fmt(result["poc_price"])
+            m1.metric("POC", f"${result['poc_price']:{price_fmt}}")
+            m2.metric("VAH", f"${result['vah_price']:{price_fmt}}")
+            m3.metric("VAL", f"${result['val_price']:{price_fmt}}")
+            va_width = result["vah_price"] - result["val_price"]
+            m4.metric("VA Width", f"${va_width:{price_fmt}}")
+            m5.metric("Total Vol", f"{result['total_volume']:,.0f}")
+        else:
+            st.info("No volume profile data available. Showing chart only.")
 
         yaxis_title = "Price (USD)" if source == "yahoo" else "Price (USDT)"
-
-        fig.update_layout(
-            height=500,
-            margin=dict(l=10, r=10, t=10, b=10),
-            xaxis_title="Volume",
-            yaxis_title=yaxis_title,
-            showlegend=False,
-            bargap=0,
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)",
+        base_hex = COLORS.get(sym, "#5DADE2" if source == "yahoo" else "#888888")
+        fig = build_chart_figure(
+            chart_df,
+            result,
+            base_hex,
+            yaxis_title,
+            vp_position,
+            show_volume_bars,
+            vp_opacity=vp_opacity,
         )
 
-        st.plotly_chart(fig, use_container_width=True, key=f"chart_{sym}")
+        render_interactive_chart(fig, chart_df, key=f"chart_{sym}")
+
+        if result is not None and vp_position != "off":
+            st.caption(
+                f"Volume Profile colors: ■ POC ({base_hex}, full)  "
+                f"■ Value Area ({base_hex}, medium)  "
+                f"■ Outside VA ({base_hex}, faint)"
+            )
 
 # ── Cross-source comparison (Binance only) ──
 
@@ -554,13 +987,13 @@ if source == "tick":
             except Exception:
                 kline_profiles[sym] = None
 elif source == "kline":
-    kline_profiles = {sym: results.get(sym) for sym in SYMBOLS}
+    kline_profiles = {sym: valid_results.get(sym) for sym in SYMBOLS}
 
 # ── Comparison Summary ──────────────────────────────────────────
 
-tick_profiles = results if source == "tick" else None
+tick_profiles = valid_results if source == "tick" else None
 
-if all(r is not None for r in results.values()):
+if valid_results:
     st.divider()
     st.subheader("Comparison Summary")
 
@@ -594,7 +1027,7 @@ if all(r is not None for r in results.values()):
     else:
         # POC/VAH/VAL text summary
         st.markdown("**POC / VAH / VAL**")
-        for sym, r in results.items():
+        for sym, r in valid_results.items():
             if r is None:
                 continue
             price_fmt = _price_fmt(r["poc_price"])
@@ -609,14 +1042,14 @@ if all(r is not None for r in results.values()):
 
     with comp_col1:
         st.markdown("**POC (Point of Control)**")
-        for sym, r in results.items():
+        for sym, r in valid_results.items():
             if r is not None:
                 price_fmt = _price_fmt(r["poc_price"])
                 st.write(f"{sym}: ${r['poc_price']:{price_fmt}}")
 
     with comp_col2:
         st.markdown("**Value Area Width**")
-        for sym, r in results.items():
+        for sym, r in valid_results.items():
             if r is not None:
                 va_w = r["vah_price"] - r["val_price"]
                 price_fmt = _price_fmt(r["poc_price"])
@@ -624,7 +1057,7 @@ if all(r is not None for r in results.values()):
 
     with comp_col3:
         st.markdown("**Total Volume**")
-        for sym, r in results.items():
+        for sym, r in valid_results.items():
             if r is not None:
                 st.write(f"{sym}: {r['total_volume']:,.0f}")
 
